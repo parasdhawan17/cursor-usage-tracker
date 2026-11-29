@@ -399,7 +399,7 @@ struct CursorDashboardView: View {
                     }
                 }
             } else {
-                ServiceEmptyState(service: .cursor, connected: SessionTokenStore.hasToken, error: viewModel.cursorError) { Task { await viewModel.refreshCursor() } }
+                ServiceEmptyState(service: .cursor, connected: SessionTokenStore.hasToken, error: viewModel.cursorError, expired: viewModel.cursorNeedsNewToken) { Task { await viewModel.refreshCursor() } }
             }
         }
     }
@@ -483,7 +483,7 @@ struct CodexDashboardView: View {
                     }
                 }
             } else {
-                ServiceEmptyState(service: .codex, connected: CodexTokenStore.hasCredentials, error: viewModel.codexError) { Task { await viewModel.refreshCodex() } }
+                ServiceEmptyState(service: .codex, connected: CodexTokenStore.hasCredentials, error: viewModel.codexError, expired: viewModel.codexNeedsNewToken) { Task { await viewModel.refreshCodex() } }
             }
         }
     }
@@ -560,7 +560,7 @@ struct ClaudeDashboardView: View {
                     }
                 }
             } else {
-                ServiceEmptyState(service: .claude, connected: ClaudeTokenStore.hasCredentials, error: viewModel.claudeError) { Task { await viewModel.refreshClaude() } }
+                ServiceEmptyState(service: .claude, connected: ClaudeTokenStore.hasCredentials, error: viewModel.claudeError, expired: viewModel.claudeNeedsNewToken) { Task { await viewModel.refreshClaude() } }
             }
         }
     }
@@ -664,13 +664,14 @@ private struct ServiceEmptyState: View {
     let service: TrackedService
     let connected: Bool
     let error: String?
+    var expired: Bool = false
     let refresh: () -> Void
 
     var body: some View {
         DashboardEmptyState(
-            title: connected ? "Usage unavailable" : "Connect \(service.title)",
+            title: expired ? "\(service.title) token expired" : (connected ? "Usage unavailable" : "Connect \(service.title)"),
             message: error ?? "Connect this service in Settings to see its usage.",
-            icon: connected ? "exclamationmark.triangle" : "link.badge.plus",
+            icon: expired ? "key.slash" : (connected ? "exclamationmark.triangle" : "link.badge.plus"),
             actionTitle: connected ? "Try again" : nil,
             action: connected ? refresh : nil
         )

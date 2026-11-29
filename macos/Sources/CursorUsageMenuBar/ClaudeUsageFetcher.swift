@@ -19,12 +19,15 @@ enum ClaudeUsageFetcherError: LocalizedError {
     case missingCredentials
     case unauthorized
     case invalidResponse
+    case rateLimited(retryAfter: TimeInterval)
     case unavailable(String)
 
     var errorDescription: String? {
         switch self {
         case .missingCredentials: return "Add a Claude token in Settings."
         case .unauthorized: return "Claude token expired. Open Claude Code to refresh it, then Auto fill and Save in Settings."
+        case .rateLimited(let retryAfter):
+            return "Claude is rate limiting usage checks. Retrying in \(max(1, Int((retryAfter / 60).rounded(.up)))) min."
         case .invalidResponse: return "Claude returned an unrecognized usage response."
         case .unavailable(let message): return message
         }
@@ -60,6 +63,10 @@ enum ClaudeUsageFetcher {
         }
         if http.statusCode == 401 || http.statusCode == 403 {
             throw ClaudeUsageFetcherError.unauthorized
+        }
+        if http.statusCode == 429 {
+            let header = http.value(forHTTPHeaderField: "Retry-After").flatMap(TimeInterval.init)
+            throw ClaudeUsageFetcherError.rateLimited(retryAfter: min(max(header ?? 300, 120), 3_600))
         }
         guard http.statusCode == 200 else {
             throw ClaudeUsageFetcherError.unavailable("Claude usage endpoint returned HTTP \(http.statusCode).")
