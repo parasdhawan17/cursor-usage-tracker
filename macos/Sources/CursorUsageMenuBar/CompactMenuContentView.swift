@@ -8,7 +8,6 @@ struct CompactMenuContentView: View {
         VStack(alignment: .leading, spacing: 0) {
             panelHeader
             VStack(alignment: .leading, spacing: 12) {
-                ServiceSelector(selection: $viewModel.selectedService)
                 selectedSummary
                 quickInsights
             }
@@ -98,7 +97,7 @@ struct CompactMenuContentView: View {
                     isAllowed: true
                 )
             } else {
-                compactEmpty(service: .cursor, connected: SessionTokenStore.hasToken, error: viewModel.cursorError)
+                compactEmpty(service: .cursor, connected: SessionTokenStore.hasToken, error: viewModel.cursorError, expired: viewModel.cursorNeedsNewToken)
             }
         case .codex:
             if let snapshot = viewModel.codexSnapshot, let percent = snapshot.primaryPercent {
@@ -110,7 +109,7 @@ struct CompactMenuContentView: View {
                     isAllowed: snapshot.isAllowed
                 )
             } else {
-                compactEmpty(service: .codex, connected: CodexTokenStore.hasCredentials, error: viewModel.codexError)
+                compactEmpty(service: .codex, connected: CodexTokenStore.hasCredentials, error: viewModel.codexError, expired: viewModel.codexNeedsNewToken)
             }
         case .claude:
             if let snapshot = viewModel.claudeSnapshot, let percent = snapshot.primaryPercent {
@@ -122,7 +121,7 @@ struct CompactMenuContentView: View {
                     isAllowed: true
                 )
             } else {
-                compactEmpty(service: .claude, connected: ClaudeTokenStore.hasCredentials, error: viewModel.claudeError)
+                compactEmpty(service: .claude, connected: ClaudeTokenStore.hasCredentials, error: viewModel.claudeError, expired: viewModel.claudeNeedsNewToken)
             }
         }
     }
@@ -202,12 +201,15 @@ struct CompactMenuContentView: View {
         if viewModel.isSelectedServiceLoading { return "Updating usage…" }
         switch viewModel.selectedService {
         case .cursor:
+            if viewModel.cursorNeedsNewToken { return "Token expired" }
             if viewModel.cursorError != nil { return "Last refresh failed" }
             return SessionTokenStore.hasToken ? "Connected" : "Not connected"
         case .codex:
+            if viewModel.codexNeedsNewToken { return "Token expired" }
             if viewModel.codexError != nil { return "Last refresh failed" }
             return CodexTokenStore.hasCredentials ? "Connected" : "Not connected"
         case .claude:
+            if viewModel.claudeNeedsNewToken { return "Token expired" }
             if viewModel.claudeError != nil { return "Last refresh failed" }
             return ClaudeTokenStore.hasCredentials ? "Connected" : "Not connected"
         }
@@ -269,12 +271,12 @@ struct CompactMenuContentView: View {
         return nil
     }
 
-    private func compactEmpty(service: TrackedService, connected: Bool, error: String?) -> some View {
+    private func compactEmpty(service: TrackedService, connected: Bool, error: String?, expired: Bool = false) -> some View {
         VStack(spacing: 9) {
-            Image(systemName: connected ? "exclamationmark.triangle" : "link.badge.plus")
+            Image(systemName: expired ? "key.slash" : (connected ? "exclamationmark.triangle" : "link.badge.plus"))
                 .font(.system(size: 22, weight: .medium))
                 .foregroundStyle(connected ? Theme.warning : Theme.accent)
-            Text(connected ? "Usage unavailable" : "Connect \(service.title)")
+            Text(expired ? "\(service.title) token expired" : (connected ? "Usage unavailable" : "Connect \(service.title)"))
                 .font(.system(size: 13, weight: .semibold))
             Text(error ?? "Open the dashboard to finish connecting this service.")
                 .font(.system(size: 11))
@@ -285,90 +287,6 @@ struct CompactMenuContentView: View {
         .frame(maxWidth: .infinity, minHeight: 116)
         .padding(12)
         .compactCardSurface(tint: connected ? Theme.warning : Theme.accent)
-    }
-}
-
-private struct ServiceSelector: View {
-    @Binding var selection: TrackedService
-    @Environment(\.colorScheme) private var colorScheme
-
-    var body: some View {
-        HStack(spacing: 3) {
-            ForEach(TrackedService.allCases) { service in
-                ServiceSelectorSegment(
-                    service: service,
-                    isSelected: selection == service,
-                    colorScheme: colorScheme
-                ) {
-                    selection = service
-                }
-            }
-        }
-        .padding(3)
-        .background(
-            Theme.selectorTrack(for: colorScheme),
-            in: RoundedRectangle(cornerRadius: 9, style: .continuous)
-        )
-        .overlay {
-            RoundedRectangle(cornerRadius: 9, style: .continuous)
-                .strokeBorder(Theme.selectorBorder(for: colorScheme), lineWidth: 0.5)
-        }
-        .accessibilityElement(children: .contain)
-        .accessibilityLabel("Usage service")
-    }
-}
-
-private struct ServiceSelectorSegment: View {
-    let service: TrackedService
-    let isSelected: Bool
-    let colorScheme: ColorScheme
-    let action: () -> Void
-
-    @State private var isHovered = false
-
-    private var tint: Color { service.tint }
-
-    var body: some View {
-        Button(action: action) {
-            HStack(spacing: 6) {
-                Image(systemName: service.icon)
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(isSelected ? tint : Theme.textTertiary)
-                Text(service.title)
-                    .font(.system(size: 12, weight: isSelected ? .semibold : .medium))
-                    .foregroundStyle(isSelected ? Theme.textPrimary : Theme.textSecondary)
-            }
-            .frame(maxWidth: .infinity, minHeight: 28)
-            .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
-            .background {
-                if isSelected {
-                    RoundedRectangle(cornerRadius: 7, style: .continuous)
-                        .fill(Theme.selectorSelection(for: colorScheme))
-                        .overlay {
-                            RoundedRectangle(cornerRadius: 7, style: .continuous)
-                                .fill(tint.opacity(colorScheme == .dark ? 0.09 : 0.055))
-                        }
-                        .shadow(
-                            color: Theme.selectorShadow(for: colorScheme),
-                            radius: 2,
-                            y: 1
-                        )
-                } else if isHovered {
-                    RoundedRectangle(cornerRadius: 7, style: .continuous)
-                        .fill(Theme.selectorHover(for: colorScheme))
-                }
-            }
-            .overlay {
-                if isSelected {
-                    RoundedRectangle(cornerRadius: 7, style: .continuous)
-                        .strokeBorder(tint.opacity(colorScheme == .dark ? 0.25 : 0.14), lineWidth: 0.5)
-                }
-            }
-        }
-        .buttonStyle(.plain)
-        .onHover { isHovered = $0 }
-        .accessibilityLabel(service.title)
-        .accessibilityValue(isSelected ? "Selected" : "Not selected")
     }
 }
 

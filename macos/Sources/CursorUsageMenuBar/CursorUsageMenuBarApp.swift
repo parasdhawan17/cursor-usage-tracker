@@ -94,14 +94,20 @@ enum CursorUsageMenuBarMain {
 final class UsageViewModel: ObservableObject {
     @Published private(set) var cursorSnapshot: UsageSnapshot?
     @Published private(set) var cursorError: String?
+    /// True when Cursor rejected the stored session token (401). The user must save a new one.
+    @Published private(set) var cursorNeedsNewToken = false
     @Published private(set) var isCursorLoading = false
     @Published private(set) var codexSnapshot: CodexUsageSnapshot?
     @Published private(set) var codexTodayUsage: CodexDailyUsage?
     @Published private(set) var codexError: String?
+    /// True when Codex rejected the stored access token (401/403). The user must save a new one.
+    @Published private(set) var codexNeedsNewToken = false
     @Published private(set) var isCodexLoading = false
     @Published private(set) var claudeSnapshot: ClaudeUsageSnapshot?
     @Published private(set) var claudeLocalUsage: ClaudeLocalUsage?
     @Published private(set) var claudeError: String?
+    /// True when Claude rejected the stored token (401/403). The user must refresh it from Claude Code.
+    @Published private(set) var claudeNeedsNewToken = false
     @Published private(set) var isClaudeLoading = false
     @Published var selectedService: TrackedService = .selected {
         didSet { TrackedService.selected = selectedService }
@@ -137,6 +143,8 @@ final class UsageViewModel: ObservableObject {
     private var codexFetchTask: Task<Void, Never>?
     private var claudeFetchTask: Task<Void, Never>?
     private var lastFetchAttempt: [TrackedService: Date] = [:]
+    /// Claude's usage endpoint answers 429 if polled too often; no requests are sent until this time.
+    private var claudeBackoffUntil: Date?
 
     var hasAnyConnection: Bool {
         SessionTokenStore.hasToken || CodexTokenStore.hasCredentials || ClaudeTokenStore.hasCredentials
@@ -146,12 +154,15 @@ final class UsageViewModel: ObservableObject {
         switch selectedService {
         case .cursor:
             if let snapshot = cursorSnapshot { return "Cursor \(UsageSnapshot.formatPercent(snapshot.primaryPercent))" }
+            if cursorNeedsNewToken { return "Cursor expired" }
             return SessionTokenStore.hasToken ? "Cursor …" : "Cursor"
         case .codex:
             if let snapshot = codexSnapshot { return snapshot.menuBarLabel }
+            if codexNeedsNewToken { return "Codex expired" }
             return CodexTokenStore.hasCredentials ? "Codex …" : "Codex"
         case .claude:
             if let snapshot = claudeSnapshot { return snapshot.menuBarLabel }
+            if claudeNeedsNewToken { return "Claude expired" }
             return ClaudeTokenStore.hasCredentials ? "Claude …" : "Claude"
         }
     }
@@ -162,12 +173,15 @@ final class UsageViewModel: ObservableObject {
             if let snapshot = cursorSnapshot {
                 return snapshot.isUnlimited ? "∞" : UsageSnapshot.formatPercent(snapshot.primaryPercent)
             }
+            if cursorNeedsNewToken { return "!" }
             return SessionTokenStore.hasToken ? "…" : "—"
         case .codex:
             if let percent = codexSnapshot?.primaryPercent { return "\(Int(percent.rounded()))%" }
+            if codexNeedsNewToken { return "!" }
             return CodexTokenStore.hasCredentials ? "…" : "—"
         case .claude:
             if let percent = claudeSnapshot?.primaryPercent { return "\(Int(percent.rounded()))%" }
+            if claudeNeedsNewToken { return "!" }
             return ClaudeTokenStore.hasCredentials ? "…" : "—"
         }
     }
@@ -287,6 +301,7 @@ final class UsageViewModel: ObservableObject {
         SessionTokenStore.delete()
         cursorSnapshot = nil
         cursorError = nil
+        cursorNeedsNewToken = false
     }
 
     func removeClaudeConnection() {
@@ -294,6 +309,7 @@ final class UsageViewModel: ObservableObject {
         claudeSnapshot = nil
         claudeLocalUsage = nil
         claudeError = nil
+        claudeNeedsNewToken = false
     }
 
     func removeCodexConnection() {
@@ -301,6 +317,7 @@ final class UsageViewModel: ObservableObject {
         codexSnapshot = nil
         codexTodayUsage = nil
         codexError = nil
+        codexNeedsNewToken = false
     }
 
     func setLaunchAtLoginEnabled(_ enabled: Bool) {
@@ -384,8 +401,16 @@ final class UsageViewModel: ObservableObject {
                 let data = try await UsageFetcher.fetchOffMainActor()
                 cursorSnapshot = data
                 cursorError = nil
+                cursorNeedsNewToken = false
             } catch {
                 cursorError = error.localizedDescription
+                if let fetchError = error as? UsageFetcherError, case .unauthorized = fetchError {
+                    // Old numbers would look current, so drop them and ask for a new token.
+                    cursorNeedsNewToken = true
+                    cursorSnapshot = nil
+                } else {
+                    cursorNeedsNewToken = false
+                }
             }
         }
         await cursorFetchTask?.value
@@ -406,12 +431,30 @@ final class UsageViewModel: ObservableObject {
                 if showLoading { isCodexLoading = false }
             }
             do {
-                let snapshot = try await CodexUsageFetcher.fetch()
+                let snapshot: CodexUsageSnapshot
+                do {
+                    snapshot = try await CodexUsageFetcher.fetch()
+                } catch CodexUsageFetcherError.unauthorized {
+                    // Codex refreshes ~/.codex/auth.json itself; pick up the new token and retry once.
+                    guard let fresh = try? CodexTokenStore.loadFromCodexAuthFile(),
+                          fresh.accessToken != CodexTokenStore.load()?.accessToken,
+                          (try? CodexTokenStore.save(accessToken: fresh.accessToken, accountID: fresh.accountID)) != nil
+                    else { throw CodexUsageFetcherError.unauthorized }
+                    snapshot = try await CodexUsageFetcher.fetch()
+                }
                 codexSnapshot = snapshot
                 codexTodayUsage = CodexDailyUsageTracker.record(snapshot)
                 codexError = nil
+                codexNeedsNewToken = false
             } catch {
                 codexError = error.localizedDescription
+                if let fetchError = error as? CodexUsageFetcherError, case .unauthorized = fetchError {
+                    // Old numbers would look current, so drop them and ask for a new token.
+                    codexNeedsNewToken = true
+                    codexSnapshot = nil
+                } else {
+                    codexNeedsNewToken = false
+                }
             }
         }
         await codexFetchTask?.value
@@ -419,6 +462,7 @@ final class UsageViewModel: ObservableObject {
 
     func refreshClaude() async {
         guard ClaudeTokenStore.hasCredentials else { return }
+        if let until = claudeBackoffUntil, until > Date() { return }
         if let existing = claudeFetchTask {
             await existing.value
             return
@@ -432,11 +476,34 @@ final class UsageViewModel: ObservableObject {
                 if showLoading { isClaudeLoading = false }
             }
             do {
-                let snapshot = try await ClaudeUsageFetcher.fetch()
+                let snapshot: ClaudeUsageSnapshot
+                do {
+                    snapshot = try await ClaudeUsageFetcher.fetch()
+                } catch ClaudeUsageFetcherError.unauthorized {
+                    // Claude Code refreshes its own token; pick up the new one silently and retry once.
+                    guard let fresh = try? ClaudeTokenStore.loadFromClaudeCode(),
+                          fresh != ClaudeTokenStore.load(),
+                          (try? ClaudeTokenStore.save(accessToken: fresh)) != nil
+                    else { throw ClaudeUsageFetcherError.unauthorized }
+                    snapshot = try await ClaudeUsageFetcher.fetch()
+                }
                 claudeSnapshot = snapshot
+                claudeBackoffUntil = nil
                 claudeError = nil
+                claudeNeedsNewToken = false
             } catch {
                 claudeError = error.localizedDescription
+                if let fetchError = error as? ClaudeUsageFetcherError, case .rateLimited(let retryAfter) = fetchError {
+                    // Keep the last snapshot; it is still a good estimate while we wait.
+                    claudeBackoffUntil = Date().addingTimeInterval(retryAfter)
+                    claudeNeedsNewToken = false
+                } else if let fetchError = error as? ClaudeUsageFetcherError, case .unauthorized = fetchError {
+                    // Old numbers would look current, so drop them and ask for a new token.
+                    claudeNeedsNewToken = true
+                    claudeSnapshot = nil
+                } else {
+                    claudeNeedsNewToken = false
+                }
             }
             // Local logs are independent of the network call, so refresh them even if the fetch failed.
             claudeLocalUsage = await Task.detached(priority: .utility) {
